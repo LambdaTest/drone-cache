@@ -1,0 +1,41 @@
+name: vuln-scan
+
+# Builds the linux/amd64 binary the way the release does and scans it with
+# govulncheck, trivy and grype, so a dependency change shows its findings on
+# the PR before it is released. Report only: findings never fail this check.
+
+on:
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+      - name: Build linux/amd64 binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags netgo -ldflags "-s -w" -o "$RUNNER_TEMP/drone-cache" .
+      - name: Vulnerability scan
+        continue-on-error: true
+        run: bash .github/scripts/scan-go-binary.sh "$RUNNER_TEMP/drone-cache" "$RUNNER_TEMP/vuln-scan"
+      - name: Upload vulnerability scan report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuln-scan
+          path: |
+            ${{ runner.temp }}/vuln-scan/*.json
+            ${{ runner.temp }}/vuln-scan/report.md
+          if-no-files-found: ignore
