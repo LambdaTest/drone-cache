@@ -45,6 +45,10 @@ if [ ! -f "$BIN" ]; then
   exit 0
 fi
 cp "$BIN" "$OUT/scan/$NAME"
+# trivy only analyses executable files, and a binary passed through
+# actions/upload-artifact loses its mode bits: without this, trivy would
+# skip it and report 0.
+chmod +x "$OUT/scan/$NAME"
 # All three scanners read the Go build info embedded in the binary. Without it
 # (e.g. a UPX-packed binary) they would report 0 findings without checking
 # anything, so say so instead of printing a clean result.
