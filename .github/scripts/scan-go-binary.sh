@@ -12,14 +12,21 @@
 # never make this script exit non-zero: it must not block a build or release.
 set +e -uo pipefail
 
-BIN="$1"
-OUT="$2"
+BIN="${1:-}"
+OUT="${2:-}"
+if [ -z "$BIN" ] || [ -z "$OUT" ]; then
+  echo "::warning::usage: scan-go-binary.sh <binary> <out-dir> - nothing scanned."
+  exit 0
+fi
 GOVULNCHECK_VERSION="${GOVULNCHECK_VERSION:-v1.10.0}"
-TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2}"
-GRYPE_IMAGE="${GRYPE_IMAGE:-anchore/grype:v0.122.1}"
+# Pinned by digest (same tags as go-ci's scanner adapters) so a re-pushed tag
+# cannot change what runs.
+TRIVY_IMAGE="${TRIVY_IMAGE:-aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb}"
+GRYPE_IMAGE="${GRYPE_IMAGE:-anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c}"
 
 NAME=$(basename "$BIN")
 mkdir -p "$OUT/scan"
+OUT=$(cd "$OUT" && pwd)   # GOBIN and the docker mounts need an absolute path
 REPORT="$OUT/report.md"
 FINDINGS="$OUT/findings.json"   # one array, all scanners, one shape
 echo '[]' > "$FINDINGS"
@@ -38,7 +45,15 @@ if [ ! -f "$BIN" ]; then
   exit 0
 fi
 cp "$BIN" "$OUT/scan/$NAME"
-GOV=$(go version "$BIN" 2>/dev/null | awk '{print $NF}')
+# All three scanners read the Go build info embedded in the binary. Without it
+# (e.g. a UPX-packed binary) they would report 0 findings without checking
+# anything, so say so instead of printing a clean result.
+if ! GOV=$(go version "$BIN" 2> /dev/null | awk '{print $NF}') || [ -z "$GOV" ]; then
+  echo "::warning::$NAME is not a readable Go binary (no build info, e.g. UPX-packed) - nothing scanned."
+  printf '## Vulnerability scan: `%s`\n\n**Not scanned:** `%s` is not a readable Go binary (no embedded build info, e.g. UPX-packed), so no scanner can check it.\n' "$NAME" "$BIN" > "$REPORT"
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] && cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+  exit 0
+fi
 
 # --- govulncheck ------------------------------------------------------------
 # -scan=module reports each vulnerable module version (what image scanners
@@ -66,35 +81,41 @@ fi
 
 # --- trivy / grype (directory scan of the binary) -----------------------------
 if command -v docker > /dev/null 2>&1 && docker info > /dev/null 2>&1; then
-  if docker run --rm -v "$OUT/scan:/scan:ro" "$TRIVY_IMAGE" rootfs --quiet --scanners vuln --format json /scan \
+  # A scan counts only when the tool ran AND its output parsed into a JSON
+  # array; otherwise the row says why, never a blank or a 0.
+  if ! docker run --rm -v "$OUT/scan:/scan:ro" "$TRIVY_IMAGE" rootfs --quiet --scanners vuln --format json /scan \
        > "$OUT/trivy.json" 2> "$OUT/trivy.err"; then
-    jq '[ .Results[]? | .Vulnerabilities[]? | {
+    echo "::warning::trivy did not run on $NAME: $(tail -1 "$OUT/trivy.err")"
+    STATUS+=("| trivy (\`${TRIVY_IMAGE%@*}\`) | did not run |")
+  elif ! jq -e '[ .Results[]? | .Vulnerabilities[]? | {
             id: .VulnerabilityID,
             cve: (if (.VulnerabilityID | startswith("CVE-")) then .VulnerabilityID else "" end),
             severity: (.Severity // "unknown" | ascii_downcase),
             package: .PkgName, version: .InstalledVersion, fix: (.FixedVersion // "")
-          } ]' "$OUT/trivy.json" > "$OUT/trivy.norm.json"
-    add_findings trivy "$OUT/trivy.norm.json"
-    STATUS+=("| trivy (\`${TRIVY_IMAGE}\`) | $(jq length "$OUT/trivy.norm.json") |")
+          } ]' "$OUT/trivy.json" > "$OUT/trivy.norm.json" 2> "$OUT/trivy.jq.err"; then
+    echo "::warning::trivy output on $NAME could not be parsed: $(tail -1 "$OUT/trivy.jq.err")"
+    STATUS+=("| trivy (\`${TRIVY_IMAGE%@*}\`) | could not parse output |")
   else
-    echo "::warning::trivy did not run on $NAME: $(tail -1 "$OUT/trivy.err")"
-    STATUS+=("| trivy (\`${TRIVY_IMAGE}\`) | did not run |")
+    add_findings trivy "$OUT/trivy.norm.json"
+    STATUS+=("| trivy (\`${TRIVY_IMAGE%@*}\`) | $(jq length "$OUT/trivy.norm.json") |")
   fi
 
-  if docker run --rm -v "$OUT/scan:/scan:ro" "$GRYPE_IMAGE" dir:/scan -o json \
+  if ! docker run --rm -v "$OUT/scan:/scan:ro" "$GRYPE_IMAGE" dir:/scan -o json \
        > "$OUT/grype.json" 2> "$OUT/grype.err"; then
-    jq '[ .matches[]? | {
+    echo "::warning::grype did not run on $NAME: $(tail -1 "$OUT/grype.err")"
+    STATUS+=("| grype (\`${GRYPE_IMAGE%@*}\`) | did not run |")
+  elif ! jq -e '[ .matches[]? | {
             id: .vulnerability.id,
             cve: ([.vulnerability.id] + [.relatedVulnerabilities[]?.id] | map(select(startswith("CVE-"))) | unique | join(", ")),
             severity: (.vulnerability.severity // "unknown" | ascii_downcase),
             package: .artifact.name, version: .artifact.version,
             fix: ((.vulnerability.fix.versions // []) | join(", "))
-          } ]' "$OUT/grype.json" > "$OUT/grype.norm.json"
-    add_findings grype "$OUT/grype.norm.json"
-    STATUS+=("| grype (\`${GRYPE_IMAGE}\`) | $(jq length "$OUT/grype.norm.json") |")
+          } ]' "$OUT/grype.json" > "$OUT/grype.norm.json" 2> "$OUT/grype.jq.err"; then
+    echo "::warning::grype output on $NAME could not be parsed: $(tail -1 "$OUT/grype.jq.err")"
+    STATUS+=("| grype (\`${GRYPE_IMAGE%@*}\`) | could not parse output |")
   else
-    echo "::warning::grype did not run on $NAME: $(tail -1 "$OUT/grype.err")"
-    STATUS+=("| grype (\`${GRYPE_IMAGE}\`) | did not run |")
+    add_findings grype "$OUT/grype.norm.json"
+    STATUS+=("| grype (\`${GRYPE_IMAGE%@*}\`) | $(jq length "$OUT/grype.norm.json") |")
   fi
 else
   echo "::warning::docker is not available - trivy and grype skipped."
