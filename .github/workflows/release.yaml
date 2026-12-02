@@ -26,3 +26,24 @@ jobs:
           args: release --rm-dist
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Report only: scans the released Linux binary (the one the HyperExecute
+      # init image takes) with govulncheck, trivy and grype. Never fails the release.
+      - name: Vulnerability scan of the released Linux binary
+        continue-on-error: true
+        run: |
+          BIN=$(find target/dist -type f -name drone-cache -path '*linux_amd64*' | head -1)
+          if [ -z "$BIN" ]; then
+            echo "::warning::No linux/amd64 drone-cache binary under target/dist - nothing scanned."
+            exit 0
+          fi
+          bash .github/scripts/scan-go-binary.sh "$BIN" "$RUNNER_TEMP/vuln-scan"
+      - name: Upload vulnerability scan report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuln-scan
+          path: |
+            ${{ runner.temp }}/vuln-scan/*.json
+            ${{ runner.temp }}/vuln-scan/report.md
+          if-no-files-found: ignore
