@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -177,6 +178,12 @@ func (b *Backend) Get(ctx context.Context, p string, w io.Writer) error {
 			resp, err := retriableClient.Get(reqURL)
 			if err != nil {
 				errCh <- fmt.Errorf("get object from cdn, %w", err)
+				return
+			}
+			// A missing blob comes back as a 404 body; reading it as an archive fails with "unexpected EOF".
+			if resp.StatusCode != http.StatusOK {
+				internal.CloseWithErrLogf(b.logger, resp.Body, "cdn response body")
+				errCh <- fmt.Errorf("get object from cdn, unexpected status %d", resp.StatusCode)
 				return
 			}
 			respBody = resp.Body
